@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+torch
+transformers
+accelerate
+bitsandbytes
+python-dotenv
+pydantic
