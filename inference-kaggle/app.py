@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import hmac
 import os
-from typing import Annotated
+import traceback
+from typing import Annotated, Any
 
 import torch
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, status
-from fastapi.responses import StreamingResponse
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import ValidationError
 
 from model_loader import generate, generate_stream, get_model_settings, is_model_loaded
 from schemas import GenerateRequest, GenerateResponse
@@ -22,6 +24,16 @@ def _get_expected_token() -> str:
     if not token:
         raise RuntimeError("INFERENCE_API_TOKEN is not configured.")
     return token
+
+
+def _debug_errors_enabled() -> bool:
+    return os.getenv("DEBUG_ERRORS", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "y",
+        "on",
+    }
 
 
 def require_inference_auth(
@@ -43,6 +55,34 @@ def require_inference_auth(
         )
 
 
+def _parse_generate_request(payload: dict[str, Any]) -> GenerateRequest:
+    try:
+        return GenerateRequest.model_validate(payload)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=exc.errors(),
+        ) from exc
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(
+    request: Request,
+    exc: Exception,
+) -> JSONResponse:
+    traceback.print_exc()
+
+    if _debug_errors_enabled():
+        detail = f"{type(exc).__name__}: {exc}"
+    else:
+        detail = "Internal server error."
+
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": detail},
+    )
+
+
 @app.get("/health")
 def health() -> dict:
     settings = get_model_settings()
@@ -62,19 +102,32 @@ def health() -> dict:
     response_model=GenerateResponse,
     dependencies=[Depends(require_inference_auth)],
 )
-def generate_route(request: GenerateRequest) -> GenerateResponse:
+def generate_route(
+    payload: dict[str, Any] = Body(...),
+) -> GenerateResponse:
+    request = _parse_generate_request(payload)
+
     try:
         text = generate(request)
         return GenerateResponse(text=text)
+
     except RuntimeError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
+
     except Exception as exc:
+        traceback.print_exc()
+
+        if _debug_errors_enabled():
+            detail = f"{type(exc).__name__}: {exc}"
+        else:
+            detail = "Generation failed."
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Generation failed.",
+            detail=detail,
         ) from exc
 
 
@@ -82,19 +135,32 @@ def generate_route(request: GenerateRequest) -> GenerateResponse:
     "/generate/stream",
     dependencies=[Depends(require_inference_auth)],
 )
-def generate_stream_route(request: GenerateRequest) -> StreamingResponse:
+def generate_stream_route(
+    payload: dict[str, Any] = Body(...),
+) -> StreamingResponse:
+    request = _parse_generate_request(payload)
+
     try:
         return StreamingResponse(
             generate_stream(request),
             media_type="text/plain; charset=utf-8",
         )
+
     except RuntimeError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
+
     except Exception as exc:
+        traceback.print_exc()
+
+        if _debug_errors_enabled():
+            detail = f"{type(exc).__name__}: {exc}"
+        else:
+            detail = "Streaming generation failed."
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Streaming generation failed.",
+            detail=detail,
         ) from exc
